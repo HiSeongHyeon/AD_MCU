@@ -130,6 +130,7 @@ static ai_float out_tds_z[6];  // 실제 매크로가 있다면 그걸 사용
 
 #define NUM_MEASUREMENTS 100
 
+//static float initial_g_usb_times[NUM_MEASUREMENTS];
 static float g_usb_times[NUM_MEASUREMENTS];
 static float g_model_times[NUM_MEASUREMENTS];
 static float g_lcd_times[NUM_MEASUREMENTS];
@@ -169,12 +170,15 @@ static void USB_Recover(void);
 static const char* HostStateStr(ApplicationTypeDef s);
 static bool USB_WaitReady(uint32_t wait_ms);
 
-static bool USB_ReadBlock(float *MAI, int N);
+static bool USB_ReadBlock(float *MAI, int N, float *);
 static bool Model_Init(void);
 static bool Model_RunOnce(const float *in2048, int *top_cls, float *top_prob);
 static void LCD_PrintPaddedLine(uint8_t row, const char* s);
 static void LCD_ShowResult(int cls, float prob);
 static void compute_tds_features(const float *x, int N, float tds_out[6]);
+
+static void DWT_Init(void);
+static void PrintTimeStats(const char* name, const float* arr, int n);
 
 /* USER CODE END PFP */
 
@@ -250,25 +254,26 @@ int main(void)
   while (1)
   {
       uint32_t t0, t1;
-      float usb_ms = 0.0f;
+      float usb_collect_ms = 0.0f;
+//      float usb_ms = 0.0f;
       float model_ms = 0.0f;
       float lcd_ms = 0.0f;
+
 
       /* 0) 호스트 상태 갱신 (안전하게 한 번 호출) */
       MX_USB_HOST_Process();
 
       /* 1) USB_ReadBlock 시간 측정 */
-      t0 = DWT->CYCCNT;
-      if (!USB_ReadBlock(sample_buffer, SAMPLES_TO_SAVE)) {
-          t1 = DWT->CYCCNT;
-          usb_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
+//      t0 = DWT->CYCCNT;
+      if (!USB_ReadBlock(sample_buffer, SAMPLES_TO_SAVE, &usb_collect_ms)) {
+//          t1 = DWT->CYCCNT;
 
           vPrintString("[USB] read fail, try recover\r\n");
           // 실패한 경우는 통계에 넣지 않고 그냥 다음 루프로
           continue;
       }
-      t1 = DWT->CYCCNT;
-      usb_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
+//      t1 = DWT->CYCCNT;
+//      usb_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
 
       /* 2) 모델 추론 시간 측정 */
       int   cls  = -1;
@@ -294,7 +299,8 @@ int main(void)
 
       /* 4) 측정값 배열에 저장 */
       if (g_meas_count < NUM_MEASUREMENTS) {
-          g_usb_times[g_meas_count]   = usb_ms;
+//    	  initial_g_usb_times[g_meas_count]   = usb_ms;
+          g_usb_times[g_meas_count]   = usb_collect_ms;
           g_model_times[g_meas_count] = model_ms;
           g_lcd_times[g_meas_count]   = lcd_ms;
           g_meas_count++;
@@ -303,6 +309,7 @@ int main(void)
       /* 5) 100번 쌓이면 통계 출력 후 다시 0부터 시작 */
       if (g_meas_count >= NUM_MEASUREMENTS) {
           vPrintString("\r\n====== PIPELINE TIME STATS (ms) ======\r\n");
+//          PrintTimeStats("[Initial USB ]",  initial_g_usb_times,   NUM_MEASUREMENTS);
           PrintTimeStats("[USB ]",  g_usb_times,   NUM_MEASUREMENTS);
           PrintTimeStats("[MODEL]", g_model_times, NUM_MEASUREMENTS);
           PrintTimeStats("[LCD ]",  g_lcd_times,   NUM_MEASUREMENTS);
@@ -314,6 +321,7 @@ int main(void)
       // 필요하면 전체 루프 주기 조절
       // HAL_Delay(10);  // 예: 루프 사이 10ms 휴식
   }
+}
 
 
 ///**
@@ -659,13 +667,14 @@ static bool USB_WaitReady(uint32_t wait_ms)
     return false;
 }
 
-static bool USB_ReadBlock(float *dst, int N)
+static bool USB_ReadBlock(float *dst, int N, float *collect_ms)
 {
     static uint8_t isoc_submitted = 0;
+    uint32_t t0_cycles = 0, t1_cycles = 0;
+    bool timing_started = false;
 
-    /* READY 대기 (최대 5초) */
     if (Appli_state != APPLICATION_READY) {
-        if (!USB_WaitReady(20000)) { // << 기다리는 시간 크게
+        if (!USB_WaitReady(20000)) {
             vPrintString("[USB] not READY (timeout)\r\n");
             return false;
         }
@@ -679,14 +688,13 @@ static bool USB_ReadBlock(float *dst, int N)
         return false;
     }
 
-    const uint32_t FRAME_TIMEOUT_MS = 2000;   // 프레임 대기 타임아웃(늘림)
+    const uint32_t FRAME_TIMEOUT_MS = 2000;
     uint32_t last_frame_tick = HAL_GetTick();
     int collected = 0;
 
     while (collected < N) {
         MX_USB_HOST_Process();
 
-        /* 연결 끊김 감지 */
         if (Appli_state == APPLICATION_DISCONNECT || hUsbHostFS.pActiveClass == NULL) {
             vPrintString("[USB] disconnected during read\r\n");
             return false;
@@ -694,7 +702,6 @@ static bool USB_ReadBlock(float *dst, int N)
 
         uint8_t *ubuf = audio_handle->microphone.buf;
 
-        /* 최초 submit */
         if (!isoc_submitted) {
             if (USBH_IsocReceiveData(&hUsbHostFS, ubuf,
                     audio_handle->microphone.frame_length,
@@ -702,7 +709,6 @@ static bool USB_ReadBlock(float *dst, int N)
                 isoc_submitted = 1;
                 last_frame_tick = HAL_GetTick();
             }
-            /* 프레임 없어도 READY면 더 기다려 준다 */
             if ((HAL_GetTick() - last_frame_tick) > FRAME_TIMEOUT_MS)
                 return false;
             HAL_Delay(2);
@@ -716,14 +722,32 @@ static bool USB_ReadBlock(float *dst, int N)
             int frames_in_buf = audio_handle->microphone.frame_length / FRAME_SIZE;
             for (int i = 0; i < frames_in_buf; i += DOWNSAMPLE_FACTOR) {
                 if (collected >= N) break;
+
+                // ★ 첫 샘플 넣는 순간 t0 잡기
+                if (!timing_started && collected == 0) {
+                    t0_cycles = DWT->CYCCNT;
+                    timing_started = true;
+                }
+
                 int32_t sv = convert24bitToInt32(&ubuf[i * FRAME_SIZE]);
                 float scaled = (float)sv * SCALE_FACTOR;
                 dst[collected++] = scaled;
+
+                // ★ 마지막 샘플 채운 순간 t1 잡기
+                if (collected >= N && timing_started) {
+                    t1_cycles = DWT->CYCCNT;
+
+                    if (collect_ms) {
+                        uint32_t diff = t1_cycles - t0_cycles;
+                        *collect_ms = (float)diff * 1000.0f / (float)CPU_CLOCK_HZ;
+                    }
+                    break;
+                }
             }
             (void)USBH_IsocReceiveData(&hUsbHostFS, ubuf,
                     audio_handle->microphone.frame_length,
                     audio_handle->microphone.Pipe);
-            last_frame_tick = HAL_GetTick(); // 프레임 받았으니 타임아웃 리셋
+            last_frame_tick = HAL_GetTick();
         }
         else if (urb == USBH_URB_ERROR || urb == USBH_URB_STALL || urb == USBH_URB_NOTREADY) {
             (void)USBH_IsocReceiveData(&hUsbHostFS, ubuf,
@@ -731,7 +755,6 @@ static bool USB_ReadBlock(float *dst, int N)
                     audio_handle->microphone.Pipe);
         }
 
-        /* READY인데 프레임이 너무 오래 안 오면 상위로 false */
         if ((HAL_GetTick() - last_frame_tick) > FRAME_TIMEOUT_MS) {
             vPrintString("[USB] frame timeout\r\n");
             return false;
@@ -739,6 +762,7 @@ static bool USB_ReadBlock(float *dst, int N)
     }
     return true;
 }
+
 
 
 /* ====== [ADD] 모델 컨텍스트/초기화/1회 추론 ====== */
