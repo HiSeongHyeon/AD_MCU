@@ -65,8 +65,8 @@ all: main-build
 main-build: RTOS-Machine-Fault-Diagnosis-test-execution_time.elf secondary-outputs
 
 # Tool invocations
-RTOS-Machine-Fault-Diagnosis-test-execution_time.elf RTOS-Machine-Fault-Diagnosis-test-execution_time.map: $(OBJS) $(USER_OBJS) C:\Users\ChoiSeongHyeon\Desktop\SR_CODE_Copy\RTOS-Machine-Fault-Diagnosis-test-execution_time\RTOS-Machine-Fault-Diagnosis-test-execution_time\STM32F401RETX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "RTOS-Machine-Fault-Diagnosis-test-execution_time.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\ChoiSeongHyeon\Desktop\SR_CODE_Copy\RTOS-Machine-Fault-Diagnosis-test-execution_time\RTOS-Machine-Fault-Diagnosis-test-execution_time\STM32F401RETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="RTOS-Machine-Fault-Diagnosis-test-execution_time.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -u _printf_float -u _scanf_float -Wl,--start-group -lc -lm -Wl,--end-group
+RTOS-Machine-Fault-Diagnosis-test-execution_time.elf RTOS-Machine-Fault-Diagnosis-test-execution_time.map: $(OBJS) $(USER_OBJS) C:\Users\ChoiSeongHyeon\Desktop\AD_MCU_PC\RTOS-Machine-Fault-Diagnosis-test-execution_time_1208\RTOS-Machine-Fault-Diagnosis-test-execution_time\STM32F401RETX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "RTOS-Machine-Fault-Diagnosis-test-execution_time.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m4 -T"C:\Users\ChoiSeongHyeon\Desktop\AD_MCU_PC\RTOS-Machine-Fault-Diagnosis-test-execution_time_1208\RTOS-Machine-Fault-Diagnosis-test-execution_time\STM32F401RETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="RTOS-Machine-Fault-Diagnosis-test-execution_time.map" -Wl,--gc-sections -static -L../Middlewares/ST/AI/Lib --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -u _printf_float -u _scanf_float -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 

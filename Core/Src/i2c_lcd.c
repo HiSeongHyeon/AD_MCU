@@ -1,6 +1,6 @@
 #include "i2c_lcd.h"
 #include "i2c.h"
-
+#include <stdio.h>
 #include "FreeRTOS.h"
 #include "task.h"
 

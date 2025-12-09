@@ -55,8 +55,8 @@
 
 #include "ai_datatypes_defines.h"
 #include "ai_platform.h"
-#include "frfconv.h"
-#include "frfconv_data.h"
+#include "wdcnn_ae.h"
+#include "wdcnn_ae_data.h"
 #include "app_x-cube-ai.h"
 /* USER CODE END Includes */
 
@@ -79,11 +79,32 @@
 #define FRAME_SIZE (CHANNELS * BYTES_PER_SAMPLE)
 #define SCALE_FACTOR (0.10197f / (32550.0f * 1.02575f))
 #define DOWNSAMPLE_FACTOR 3
+#define NUM_CLASSES 2   // 0: Normal(정상), 1: Fault(비정상)
 #define CPU_CLOCK_HZ SystemCoreClock
+
+#define AE_OUT_DIM   (AI_WDCNN_AE_OUT_1_SIZE)
+// 라벨은 그대로 쓰고, cls=0/1만 구분
+static const char* kLabels[2] = { "Normal", "Abnormal" };
+#define AE_THRESHOLD   1.795752e+00f //1.019033e+00
+
+
+
+#define RAW_MEAN   (2.114022383e-03f)  // 예:  1.234567e-03f
+#define RAW_STD    (2.735207677e-01f)  // 예:  5.678901e-02f
+static const float TDS_MEAN[6] = {
+		2.732716501e-01f, 1.175555468e+00f, 2.563099146e+00f, 2.981412649e+00f, 6.232337952e-01f, 2.184617043e+00f   // Python 값으로 교체
+};
+static const float TDS_STD[6] = {
+		1.185266767e-02, 9.522953629e-02, 2.195871472e-01, 2.879778147e-01, 1.521969140e-01, 2.726740539e-01
+};
+#define LAMBDA_TDS_SCORE   1.0f
+
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
-
+extern CRC_HandleTypeDef hcrc;
+extern I2C_HandleTypeDef hi2c1;
+extern UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
 /* 전역/외부 심볼 */
@@ -97,18 +118,25 @@ SemaphoreHandle_t xDataReadySemaphore;
 static float sample_buffer[SAMPLES_TO_SAVE];
 extern UART_HandleTypeDef huart2;
 
-static ai_u8 activations[AI_FRFCONV_DATA_ACTIVATIONS_SIZE];
-static ai_float in_data[AI_FRFCONV_IN_1_SIZE];
-static ai_float out_data[AI_FRFCONV_OUT_1_SIZE];
+static ai_u8    activations[AI_WDCNN_AE_DATA_ACTIVATIONS_SIZE];
 
-static ai_buffer *ai_input;
-static ai_buffer *ai_output;
+// 입력: raw_z (길이 2048), tds_z (길이 6)
+static ai_float in_raw_z[AI_WDCNN_AE_IN_1_SIZE];   // 2048일 것
+static ai_float in_tds_z[6];
+
+// 출력: recon_raw_z, recon_tds_z
+static ai_float out_raw_z[AI_WDCNN_AE_OUT_1_SIZE];
+static ai_float out_tds_z[6];  // 실제 매크로가 있다면 그걸 사용
+
+/* ai_input / ai_output 전역 포인터는 더 이상 사용 안 하므로 제거 */
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_I2C1_Init(void);
 static void MX_CRC_Init(void);
 void MX_USB_HOST_Process(void);
 
@@ -123,7 +151,6 @@ int32_t convert24bitToInt32(uint8_t *p);
 
 /* 프린트/태스크/헬퍼 함수 프로토타입 */
 //void vUSBhostTask(void *pv);
-void SystemClock_Config(void);
 void vPrintString(const char *str);
 void vUSBReadTask(void *pvParameters);
 void DumpHexUART(uint8_t *buf, uint16_t len);
@@ -140,7 +167,7 @@ static bool Model_Init(void);
 static bool Model_RunOnce(const float *in2048, int *top_cls, float *top_prob);
 static void LCD_PrintPaddedLine(uint8_t row, const char* s);
 static void LCD_ShowResult(int cls, float prob);
-
+static void compute_tds_features(const float *x, int N, float tds_out[6]);
 
 /* USER CODE END PFP */
 
@@ -215,35 +242,81 @@ int main(void)
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
-    {
-        // 1) USB에서 2048 샘플 수집 (블로킹)
-        if (!USB_ReadBlock(sample_buffer, SAMPLES_TO_SAVE)) {
-            vPrintString("[USB] read block failed\r\n");
-            continue;
-        }
+  {
+      /* 0) 호스트 상태 갱신 (안전하게 한 번 호출) */
+      MX_USB_HOST_Process();
 
-//        // (선택) 디버깅: 처음 3개 값
-//        char dbg[96];
-//        snprintf(dbg, sizeof(dbg), "Start: %.4f, %.4f, %.4f\r\n",
-//                 sample_buffer[0], sample_buffer[1], sample_buffer[2]);
-//        vPrintString(dbg);
+      /* 1) 2048개 샘플 수집 */
+      if (!USB_ReadBlock(sample_buffer, SAMPLES_TO_SAVE)) {
+          vPrintString("[USB] read fail, try recover\r\n");
+//          USB_Recover();          // 필요하면 호스트 리커버
+//          HAL_Delay(100);         // 잠깐 쉬고 다시 시도
+          continue;               // 다음 루프에서 다시 시도
+      }
 
-        // 2) 모델 추론
-        int top_cls = -1;
-        float top_prob = 0.0f;
-        if (!Model_RunOnce(sample_buffer, &top_cls, &top_prob)) {
-            vPrintString("[AI] run failed\r\n");
-            HAL_Delay(1);
-            continue;
-        }
+      /* 2) 모델 추론 */
+      int   cls  = -1;
+      float prob = 0.0f;
+      if (!Model_RunOnce(sample_buffer, &cls, &prob)) {
+          vPrintString("[AI] inference failed\r\n");
+//          HAL_Delay(50);
+          continue;
+      }
 
-        // 3) LCD
-        LCD_ShowResult(top_cls, top_prob);
-    }
-}
+      /* 3) LCD에 결과 표시 */
+      LCD_ShowResult(cls, prob);
+
+      /* 4) 조금 대기 (갱신 주기 조절용, 필요에 따라 변경) */
+//      HAL_Delay(50);
+  }
+
   /* USER CODE END 3 */
+}
 
-
+///**
+//  * @brief System Clock Configuration
+//  * @retval None
+//  */
+//void SystemClock_Config(void)
+//{
+//  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+//  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+//
+//  /** Configure the main internal regulator output voltage
+//  */
+//  __HAL_RCC_PWR_CLK_ENABLE();
+//  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE2);
+//
+//  /** Initializes the RCC Oscillators according to the specified parameters
+//  * in the RCC_OscInitTypeDef structure.
+//  */
+//  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+//  RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
+//  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+//  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+//  RCC_OscInitStruct.PLL.PLLM = 4;
+//  RCC_OscInitStruct.PLL.PLLN = 168;
+//  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV4;
+//  RCC_OscInitStruct.PLL.PLLQ = 7;
+//  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+//  {
+//    Error_Handler();
+//  }
+//
+//  /** Initializes the CPU, AHB and APB buses clocks
+//  */
+//  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+//                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+//  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+//  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+//  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+//  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+//
+//  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
+//  {
+//    Error_Handler();
+//  }
+//}
 
 /**
   * @brief CRC Initialization Function
@@ -271,6 +344,72 @@ static void MX_CRC_Init(void)
 
 }
 
+/**
+  * @brief I2C1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_I2C1_Init(void)
+{
+
+  /* USER CODE BEGIN I2C1_Init 0 */
+
+  /* USER CODE END I2C1_Init 0 */
+
+  /* USER CODE BEGIN I2C1_Init 1 */
+
+  /* USER CODE END I2C1_Init 1 */
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.ClockSpeed = 400000;
+  hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+  hi2c1.Init.OwnAddress1 = 0;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+  hi2c1.Init.OwnAddress2 = 0;
+  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN I2C1_Init 2 */
+
+  /* USER CODE END I2C1_Init 2 */
+
+}
+
+/**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
 
 /**
   * @brief GPIO Initialization Function
@@ -322,8 +461,6 @@ static void MX_GPIO_Init(void)
   */
 
 /* ====== [ADD] 라벨/유틸 ====== */
-static const char* kLabels8[8] = { "H","L","M1","M2","M3","U1","U2","U3" };
-
 static int argmaxf(const ai_float *x, int n) {
     int mi = 0; ai_float mv = x[0];
     for (int i = 1; i < n; ++i) if (x[i] > mv) { mv = x[i]; mi = i; }
@@ -352,6 +489,68 @@ static const char* HostStateStr(ApplicationTypeDef s){
     }
 }
 
+// x: 길이 N의 float 배열 (raw 신호)
+// tds_out[6] = [RMS, P2P, Crest, Impulse, Skewness, Kurtosis]
+static void compute_tds_features(const float *x, int N, float tds_out[6])
+{
+    double sum = 0.0;
+    double sum_sq = 0.0;
+    double max_v = -1e30, min_v = 1e30;
+    double sum_abs = 0.0;
+
+    for (int i = 0; i < N; ++i) {
+        double v = (double)x[i];
+        sum     += v;
+        sum_sq  += v * v;
+        sum_abs += fabs(v);
+        if (v > max_v) max_v = v;
+        if (v < min_v) min_v = v;
+    }
+
+    double mean = sum / (double)N;
+    double var  = sum_sq / (double)N - mean * mean;
+    if (var < 1e-24) var = 1e-24;
+    double std  = sqrt(var);
+
+    // RMS
+    double rms = sqrt(sum_sq / (double)N);
+
+    // peak-to-peak
+    double p2p = max_v - min_v;
+
+    // 절댓값 평균
+    double mean_abs = sum_abs / (double)N;
+    if (mean_abs < 1e-24) mean_abs = 1e-24;
+
+    // Crest factor = max(|x|) / RMS
+    double max_abs = fabs(max_v);
+    double min_abs = fabs(min_v);
+    if (min_abs > max_abs) max_abs = min_abs;
+    if (rms < 1e-24) rms = 1e-24;
+    double crest = max_abs / rms;
+
+    // Impulse factor = max(|x|) / mean(|x|)
+    double impulse = max_abs / mean_abs;
+
+    // Skewness, Kurtosis
+    double sum_skew = 0.0;
+    double sum_kurt = 0.0;
+    for (int i = 0; i < N; ++i) {
+        double z = ( (double)x[i] - mean ) / std;
+        double z2 = z * z;
+        sum_skew += z * z2;      // z^3
+        sum_kurt += z2 * z2;     // z^4
+    }
+    double skew = sum_skew / (double)N;
+    double kurt = sum_kurt / (double)N;
+
+    tds_out[0] = (float)rms;
+    tds_out[1] = (float)p2p;
+    tds_out[2] = (float)crest;
+    tds_out[3] = (float)impulse;
+    tds_out[4] = (float)skew;
+    tds_out[5] = (float)kurt;
+}
 
 
 // 상단에 선언
@@ -478,28 +677,52 @@ static bool Model_Init(void)
     if (g_model.ready) return true;
 
     const ai_handle acts[] = { activations };
-    ai_error err = ai_frfconv_create_and_init(&g_model.net, acts, NULL);
+
+    ai_error err = ai_wdcnn_ae_create_and_init(&g_model.net, acts, NULL);
     if (err.type != AI_ERROR_NONE) {
         vPrintString("[AI] create/init fail\r\n");
         return false;
     }
-    if (!ai_frfconv_get_report(g_model.net, &g_model.report)) {
+
+    if (!ai_wdcnn_ae_get_report(g_model.net, &g_model.report)) {
         vPrintString("[AI] get_report fail\r\n");
         return false;
     }
-    /* (권장) 출력 차원=8 확인 */
-    if (g_model.report.n_outputs < 1 || g_model.report.outputs[0].size != 8) {
-        vPrintString("[AI] ERROR: out size != 8\r\n");
+
+    /* === 여기 부분을 수정 === */
+
+    /* 원래 코드 (분류기 전용 체크)
+    if (g_model.report.n_outputs < 1 ||
+        g_model.report.outputs[0].size != NUM_CLASSES) {
+        vPrintString("[AI] ERROR: out size mismatch\r\n");
         return false;
     }
+    */
+
+    /* 오토인코더 구조에 맞게 “정상적으로 리포트만 왔는지” 정도만 확인 */
+    if (g_model.report.n_outputs < 1) {
+        vPrintString("[AI] ERROR: no outputs\r\n");
+        return false;
+    }
+
+    // 디버깅용으로 실제 입/출력 크기를 한 번 찍어 보면 도움이 됩니다.
+    {
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "[AI] in_size=%lu, out_size=%lu\r\n",
+                 (unsigned long)g_model.report.inputs[0].size,
+                 (unsigned long)g_model.report.outputs[0].size);
+        vPrintString(msg);
+    }
+
     g_model.ready = true;
     return true;
 }
 
-/* in2048을 그대로 in_data에 복사(필요 시 전처리 삽입 지점) */
-static bool Model_RunOnce(const float *in2048, int *top_cls, float *top_prob)
+
+
+static bool Model_RunOnce(const float *in2048, int *out_cls, float *out_score)
 {
-    /* 0) 모델 준비 안됐으면 자동 초기화 */
     if (!g_model.ready) {
         if (!Model_Init()) {
             vPrintString("[AI] init fail\r\n");
@@ -507,42 +730,116 @@ static bool Model_RunOnce(const float *in2048, int *top_cls, float *top_prob)
         }
     }
 
-    /* 1) 입력 복사 (필요시 전처리 자리에 추가) */
-    const int inN = (int)AI_FRFCONV_IN_1_SIZE;
-    if (inN != 2048) {
-        const int copyN = (inN < 2048) ? inN : 2048;
-        for (int i = 0; i < copyN; ++i)  in_data[i] = in2048[i];
-        for (int i = copyN; i < inN; ++i) in_data[i] = 0.0f;  /* zero-pad */
-    } else {
-        for (int i = 0; i < 2048; ++i)   in_data[i] = in2048[i];
+    const int N = SAMPLES_TO_SAVE;  // 2048
+
+    // -------------------------------------------------
+    // 1) raw 신호에서 TDS 계산 (정규화 전)
+    // -------------------------------------------------
+    float tds_raw[6];
+    compute_tds_features(in2048, N, tds_raw);
+
+    // -------------------------------------------------
+    // 2) raw z-score 정규화
+    //    z_raw[i] = (x[i] - RAW_MEAN) / RAW_STD
+    // -------------------------------------------------
+    for (int i = 0; i < N; ++i) {
+        float z = (in2048[i] - RAW_MEAN) / RAW_STD;
+        in_raw_z[i] = z;
     }
 
-    /* 2) 버퍼 바인딩 */
-    ai_buffer *ai_in  = &g_model.report.inputs[0];
-    ai_buffer *ai_out = &g_model.report.outputs[0];
-    ai_in[0].data  = AI_HANDLE_PTR(in_data);
-    ai_out[0].data = AI_HANDLE_PTR(out_data);
+    // -------------------------------------------------
+    // 3) TDS z-score 정규화
+    //    z_tds[k] = (tds_raw[k] - TDS_MEAN[k]) / TDS_STD[k]
+    // -------------------------------------------------
+    for (int k = 0; k < 6; ++k) {
+        float z = (tds_raw[k] - TDS_MEAN[k]) / TDS_STD[k];
+        in_tds_z[k] = z;
+    }
 
-    /* 3) 추론 실행 */
-    ai_i32 nb = ai_frfconv_run(g_model.net, &ai_in[0], &ai_out[0]);
+    // -------------------------------------------------
+    // 4) AI 입력/출력 버퍼 바인딩
+    //    - g_model.report.inputs/outputs 템플릿을 복사 후
+    //      data 포인터만 우리 버퍼로 교체
+    // -------------------------------------------------
+    ai_buffer ai_input[AI_WDCNN_AE_IN_NUM];
+    ai_buffer ai_output[AI_WDCNN_AE_OUT_NUM];
+
+    /* report에 들어 있는 기본 ai_buffer 템플릿 복사 */
+    memcpy(ai_input,  g_model.report.inputs,  sizeof(ai_input));
+    memcpy(ai_output, g_model.report.outputs, sizeof(ai_output));
+
+    /* input[0] : raw_z, input[1] : tds_z */
+    ai_input[0].data = AI_HANDLE_PTR(in_raw_z);
+    if (AI_WDCNN_AE_IN_NUM > 1) {
+        ai_input[1].data = AI_HANDLE_PTR(in_tds_z);
+    }
+
+    /* output[0] : recon_raw_z, output[1] : recon_tds_z */
+    ai_output[0].data = AI_HANDLE_PTR(out_raw_z);
+    if (AI_WDCNN_AE_OUT_NUM > 1) {
+        ai_output[1].data = AI_HANDLE_PTR(out_tds_z);
+    }
+
+
+    // -------------------------------------------------
+    // 5) 추론 실행
+    // -------------------------------------------------
+    ai_i32 nb = ai_wdcnn_ae_run(g_model.net, ai_input, ai_output);
     if (nb != 1) {
-        ai_error e = ai_frfconv_get_error(g_model.net);
+        ai_error e = ai_wdcnn_ae_get_error(g_model.net);
         char msg[96];
-        /* 실패 원인 로깅: type/code는 ST 런타임 에러 코드 */
-        snprintf(msg, sizeof(msg), "[AI] run err type=%d code=%d\r\n", (int)e.type, (int)e.code);
+        snprintf(msg, sizeof(msg),
+                 "[AI] run err type=%d code=%d\r\n",
+                 (int)e.type, (int)e.code);
         vPrintString(msg);
         return false;
     }
 
-    /* 4) Top-1 클래스/확률 계산 */
-    const int outN = (int)AI_FRFCONV_OUT_1_SIZE;     /* 생성된 매크로 사용이 가장 안전 */
-    int cls = argmaxf(out_data, outN);
-    float p = softmax_top1_prob(out_data, outN, cls);
+    // -------------------------------------------------
+    // 6) raw_mse, tds_mse 계산 (모두 z-score 공간에서)
+    // -------------------------------------------------
+    double err_raw = 0.0;
+    for (int i = 0; i < N; ++i) {
+        float diff = in_raw_z[i] - out_raw_z[i];
+        err_raw += (double)diff * (double)diff;
+    }
+    float raw_mse = (float)(err_raw / (double)N);
 
-    if (top_cls)  *top_cls  = cls;
-    if (top_prob) *top_prob = p;
+    float tds_mse = 0.0f;
+    if (AI_WDCNN_AE_OUT_NUM > 1) {
+        double err_tds = 0.0;
+        for (int k = 0; k < 6; ++k) {
+            float diff = in_tds_z[k] - out_tds_z[k];
+            err_tds += (double)diff * (double)diff;
+        }
+        tds_mse = (float)(err_tds / 6.0);
+    }
+
+    // Python과 동일한 anomaly score 정의
+    float score = raw_mse + LAMBDA_TDS_SCORE * tds_mse;
+
+    // -------------------------------------------------
+    // 7) threshold로 Normal / Abnormal 판정
+    // -------------------------------------------------
+    int cls = (score > AE_THRESHOLD) ? 1 : 0;   // 1: Abnormal, 0: Normal
+
+    // 디버깅용: score/threshold 로그
+    {
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "[AI] raw_mse=%.3e, tds_mse=%.3e, score=%.3e, thr=%.3e, cls=%d\r\n",
+                 (double)raw_mse, (double)tds_mse,
+                 (double)score, (double)AE_THRESHOLD, cls);
+        vPrintString(msg);
+    }
+
+    if (out_cls)   *out_cls   = cls;
+    if (out_score) *out_score = score;
+
     return true;
 }
+
+
 
 /* 16x2 LCD 한 줄을 정확히 16자로 출력(남는 칸은 공백 채움) */
 static void LCD_PrintPaddedLine(uint8_t row, const char* s) {
@@ -554,32 +851,25 @@ static void LCD_PrintPaddedLine(uint8_t row, const char* s) {
 }
 
 
-static void LCD_ShowResult(int cls, float prob)
+static void LCD_ShowResult(int cls, float mse_unused)
 {
-    const char *label = (cls >= 0 && cls < 8) ? kLabels8[cls] : "UNK";
+    /* LCD 전체 한 번 클리어 */
+    lcd_clear();
 
-    /* 윗줄: H(정상, cls==0)일 땐 공백(아무것도 출력 X),
-             그 외 결함일 땐 "Stop & Check !!" */
+    /* 커서를 첫 번째 줄, 0번 칸으로 이동 */
+    lcd_put_cursor(0, 0);
+
     if (cls == 0) {
-        LCD_PrintPaddedLine(0, "");                 // 16칸 공백으로 클리어
+        /* 정상 */
+        lcd_send_string("Normal");
     } else {
-        LCD_PrintPaddedLine(0, "Stop & Check !!");  // 길이 15, LCD 16칸 내
+        /* 비정상 */
+        lcd_send_string("Abnormal");
     }
 
-    /* 아랫줄: "<라벨> <확률%>" (소수점 2자리)
-       예: "H 99.32%" 또는 "M3 100.00%"
-       - LCD 폭 16자 안에 넉넉히 들어갑니다.
-       - 필요 시 자리맞춤(패딩)도 적용 */
-    char line2[17];
-    float pct = prob * 100.0f;
-    /* 좌측 정렬 패딩 포함(남는 칸 공백): */
-    snprintf(line2, sizeof(line2), "%-16.16s", "");  // 초기화
-    /* 실제 문자열 구성 */
-    char msg[16];
-    /* 라벨과 공백 하나, 그리고 퍼센트(소수 2자리) */
-    snprintf(msg, sizeof(msg), "%s %.2f%%", label, pct);
-    /* 최종 16자 패딩 출력 */
-    LCD_PrintPaddedLine(1, msg);
+    /* 두 번째 줄은 그냥 공백으로 초기화 (원하면 다른 문구 넣어도 됨) */
+    lcd_put_cursor(1, 0);
+    lcd_send_string("                ");  // 16칸 공백
 }
 
 

@@ -38,8 +38,6 @@ extern I2C_HandleTypeDef hi2c1;
 
 /* USER CODE END Private defines */
 
-void MX_I2C1_Init(void);
-
 /* USER CODE BEGIN Prototypes */
 
 /* USER CODE END Prototypes */
