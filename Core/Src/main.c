@@ -128,6 +128,13 @@ static ai_float in_tds_z[6];
 static ai_float out_raw_z[AI_WDCNN_AE_OUT_1_SIZE];
 static ai_float out_tds_z[6];  // 실제 매크로가 있다면 그걸 사용
 
+#define NUM_MEASUREMENTS 100
+
+static float g_usb_times[NUM_MEASUREMENTS];
+static float g_model_times[NUM_MEASUREMENTS];
+static float g_lcd_times[NUM_MEASUREMENTS];
+static int   g_meas_count = 0;
+
 /* ai_input / ai_output 전역 포인터는 더 이상 사용 안 하므로 제거 */
 
 /* USER CODE END PV */
@@ -213,8 +220,6 @@ int main(void)
   const char *boot = "[BOOT] UART ready\r\n";
   HAL_UART_Transmit(&huart2, (uint8_t*)boot, strlen(boot), 100);
 
-
-
   xDataReadySemaphore = xSemaphoreCreateBinary();
   if (xDataReadySemaphore == NULL) {
       vPrintString("[ERROR] Failed to create data ready semaphore!\r\n");
@@ -239,39 +244,77 @@ int main(void)
   }
   /* USER CODE END 2 */
 
+  DWT_Init();
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
+      uint32_t t0, t1;
+      float usb_ms = 0.0f;
+      float model_ms = 0.0f;
+      float lcd_ms = 0.0f;
+
       /* 0) 호스트 상태 갱신 (안전하게 한 번 호출) */
       MX_USB_HOST_Process();
 
-      /* 1) 2048개 샘플 수집 */
+      /* 1) USB_ReadBlock 시간 측정 */
+      t0 = DWT->CYCCNT;
       if (!USB_ReadBlock(sample_buffer, SAMPLES_TO_SAVE)) {
-          vPrintString("[USB] read fail, try recover\r\n");
-//          USB_Recover();          // 필요하면 호스트 리커버
-//          HAL_Delay(100);         // 잠깐 쉬고 다시 시도
-          continue;               // 다음 루프에서 다시 시도
-      }
+          t1 = DWT->CYCCNT;
+          usb_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
 
-      /* 2) 모델 추론 */
-      int   cls  = -1;
-      float prob = 0.0f;
-      if (!Model_RunOnce(sample_buffer, &cls, &prob)) {
-          vPrintString("[AI] inference failed\r\n");
-//          HAL_Delay(50);
+          vPrintString("[USB] read fail, try recover\r\n");
+          // 실패한 경우는 통계에 넣지 않고 그냥 다음 루프로
           continue;
       }
+      t1 = DWT->CYCCNT;
+      usb_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
 
-      /* 3) LCD에 결과 표시 */
-      LCD_ShowResult(cls, prob);
+      /* 2) 모델 추론 시간 측정 */
+      int   cls  = -1;
+      float score = 0.0f;
 
-      /* 4) 조금 대기 (갱신 주기 조절용, 필요에 따라 변경) */
-//      HAL_Delay(50);
+      t0 = DWT->CYCCNT;
+      if (!Model_RunOnce(sample_buffer, &cls, &score)) {
+          t1 = DWT->CYCCNT;
+          model_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
+
+          vPrintString("[AI] inference failed\r\n");
+          // 이것도 실패 시 통계에 넣지 않고 다음 루프로
+          continue;
+      }
+      t1 = DWT->CYCCNT;
+      model_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
+
+      /* 3) LCD 출력 시간 측정 */
+      t0 = DWT->CYCCNT;
+      LCD_ShowResult(cls, score);
+      t1 = DWT->CYCCNT;
+      lcd_ms = (float)(t1 - t0) * 1000.0f / (float)CPU_CLOCK_HZ;
+
+      /* 4) 측정값 배열에 저장 */
+      if (g_meas_count < NUM_MEASUREMENTS) {
+          g_usb_times[g_meas_count]   = usb_ms;
+          g_model_times[g_meas_count] = model_ms;
+          g_lcd_times[g_meas_count]   = lcd_ms;
+          g_meas_count++;
+      }
+
+      /* 5) 100번 쌓이면 통계 출력 후 다시 0부터 시작 */
+      if (g_meas_count >= NUM_MEASUREMENTS) {
+          vPrintString("\r\n====== PIPELINE TIME STATS (ms) ======\r\n");
+          PrintTimeStats("[USB ]",  g_usb_times,   NUM_MEASUREMENTS);
+          PrintTimeStats("[MODEL]", g_model_times, NUM_MEASUREMENTS);
+          PrintTimeStats("[LCD ]",  g_lcd_times,   NUM_MEASUREMENTS);
+          vPrintString("======================================\r\n");
+
+          g_meas_count = 0;  // 다시 새로 측정 시작
+      }
+
+      // 필요하면 전체 루프 주기 조절
+      // HAL_Delay(10);  // 예: 루프 사이 10ms 휴식
   }
 
-  /* USER CODE END 3 */
-}
 
 ///**
 //  * @brief System Clock Configuration
@@ -478,6 +521,41 @@ static void DWT_Init(void) {
     DWT->CYCCNT = 0;
     DWT->CTRL |= 1;
 }
+
+/* USER CODE BEGIN 4 */
+
+static void PrintTimeStats(const char* name, const float* arr, int n)
+{
+    float min_v = FLT_MAX;
+    float max_v = 0.0f;
+    double sum = 0.0;
+
+    for (int i = 0; i < n; ++i) {
+        float v = arr[i];
+        if (v < min_v) min_v = v;
+        if (v > max_v) max_v = v;
+        sum += (double)v;
+    }
+
+    double avg = sum / (double)n;
+
+    double sum_sq_diff = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double diff = (double)arr[i] - avg;
+        sum_sq_diff += diff * diff;
+    }
+    double var = sum_sq_diff / (double)n;
+    double std = sqrt(var);
+
+    char buf[128];
+    int len = 0;
+
+    len = snprintf(buf, sizeof(buf),
+                   "%s: avg=%.3f ms, std=%.3f ms, min=%.3f ms, max=%.3f ms\r\n",
+                   name, (float)avg, (float)std, min_v, max_v);
+    HAL_UART_Transmit(&huart2, (uint8_t*)buf, len, HAL_MAX_DELAY);
+}
+
 
 static const char* HostStateStr(ApplicationTypeDef s){
     switch(s){
@@ -823,15 +901,15 @@ static bool Model_RunOnce(const float *in2048, int *out_cls, float *out_score)
     // -------------------------------------------------
     int cls = (score > AE_THRESHOLD) ? 1 : 0;   // 1: Abnormal, 0: Normal
 
-    // 디버깅용: score/threshold 로그
-    {
-        char msg[128];
-        snprintf(msg, sizeof(msg),
-                 "[AI] raw_mse=%.3e, tds_mse=%.3e, score=%.3e, thr=%.3e, cls=%d\r\n",
-                 (double)raw_mse, (double)tds_mse,
-                 (double)score, (double)AE_THRESHOLD, cls);
-        vPrintString(msg);
-    }
+//    // 디버깅용: score/threshold 로그
+//    {
+//        char msg[128];
+//        snprintf(msg, sizeof(msg),
+//                 "[AI] raw_mse=%.3e, tds_mse=%.3e, score=%.3e, thr=%.3e, cls=%d\r\n",
+//                 (double)raw_mse, (double)tds_mse,
+//                 (double)score, (double)AE_THRESHOLD, cls);
+//        vPrintString(msg);
+//    }
 
     if (out_cls)   *out_cls   = cls;
     if (out_score) *out_score = score;
